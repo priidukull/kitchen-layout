@@ -1,0 +1,938 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Scene</title>
+<!-- A read-only look at an exported scene, also on a phone: an overview from above and a
+     walk at eye height. Served by scene_viewer.py --view. Nothing here saves anything. -->
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; position: fixed; background: #222; color: #eee;
+               font: 15px/1.4 system-ui, sans-serif; overscroll-behavior: none;
+               -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+               -webkit-tap-highlight-color: transparent; }
+  /* The page handles every gesture on the model itself: the browser must not scroll or zoom. */
+  canvas { display: block; position: fixed; left: 0; top: 0; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  button { font: inherit; color: #fff; background: rgba(40, 40, 40, .88); border: 0; cursor: pointer;
+           touch-action: manipulation; }
+  #bar { position: fixed; left: 0; right: 0; bottom: calc(12px + env(safe-area-inset-bottom));
+         display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
+  #controls { display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: auto; }
+  #modes { display: flex; border-radius: 26px; overflow: hidden; box-shadow: 0 1px 6px rgba(0, 0, 0, .5); }
+  #modes button { min-width: 116px; height: 52px; padding: 0 18px; font-size: 16px; }
+  #modes button[aria-pressed=true] { background: #3a6ea5; font-weight: 600; }
+  #cutrow { display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 16px; border-radius: 22px;
+            background: rgba(40, 40, 40, .88); width: min(330px, calc(100vw - 56px)); box-sizing: border-box; }
+  #cutrow label { flex: 0 0 auto; min-width: 8.2em; }
+  input[type=range] { flex: 1; min-width: 0; height: 44px; margin: 0; accent-color: #6fa8dc; }
+  #hint { padding: 4px 12px; border-radius: 12px; background: rgba(20, 20, 20, .7); color: #ddd; font-size: 13px;
+          transition: opacity .6s; text-align: center; max-width: calc(100vw - 40px); pointer-events: none; }
+  #hint.gone { opacity: 0; }
+  #info { position: fixed; top: calc(10px + env(safe-area-inset-top)); right: calc(10px + env(safe-area-inset-right));
+          width: 48px; height: 48px; border-radius: 24px; font-size: 20px; font-weight: 600;
+          box-shadow: 0 1px 6px rgba(0, 0, 0, .5); }
+  #panel { position: fixed; top: calc(66px + env(safe-area-inset-top)); right: calc(10px + env(safe-area-inset-right));
+           width: min(300px, calc(100vw - 20px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+           max-height: calc(100% - 150px); overflow-y: auto; touch-action: pan-y; box-sizing: border-box;
+           padding: 12px 14px; background: rgba(20, 20, 20, .9); border-radius: 10px; }
+  #panel[hidden] { display: none; }
+  #panel h1 { font-size: 16px; margin: 0 0 4px; }
+  #panel p { margin: 6px 0; color: #ccc; }
+  #panel .row { display: flex; align-items: center; gap: 10px; }
+  #problem { color: #f99; }
+  #load { position: fixed; left: 0; right: 0; top: 45%; text-align: center; color: #ccc; pointer-events: none; }
+  @media (max-height: 430px) {  /* a phone held sideways: the controls beside each other */
+    #controls { flex-direction: row; gap: 12px; }
+    #cutrow { width: min(300px, 40vw); height: 52px; border-radius: 26px; }
+    #panel { max-height: calc(100% - 80px); }
+  }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+               "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/" } }
+</script>
+</head>
+<body>
+<button id="info" aria-label="About this view" aria-expanded="false">i</button>
+<div id="panel" hidden>
+  <h1 id="title">Scene</h1>
+  <p id="count"></p>
+  <p id="problem" hidden></p>
+  <p><b>Overview</b>: drag to turn the model, pinch or the wheel to zoom, two fingers (or the right button) to move it.
+     The slider cuts the model off at a height, to see into the rooms. Tap a floor to put the blue dot there.</p>
+  <p><b>Walk</b>: you stand at the blue dot. Tap a spot on the floor to go there, drag to look around.
+     With a keyboard: W A S D or the arrows walk, Shift is faster.</p>
+  <div class="row"><label for="exposure">Brightness</label><input id="exposure" type="range" min="-3" max="3" step="0.1" value="0"></div>
+  <p>This is a rough preview of the model's shapes and colours, not its real light. Nothing here changes the model.</p>
+</div>
+<div id="bar">
+  <div id="hint" class="gone"></div>
+  <div id="controls">
+    <div id="cutrow"><label for="cut" id="cutlabel">Cut</label><input id="cut" type="range" step="0.05"></div>
+    <div id="modes">
+      <button id="overview" aria-pressed="true">Overview</button>
+      <button id="walk" aria-pressed="false">Walk</button>
+    </div>
+  </div>
+</div>
+<div id="load">Loading…</div>
+<script type="module">
+import * as THREE from "three";
+import { PLYLoader } from "three/addons/loaders/PLYLoader.js";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+
+const EYE = 1.6;            // metres from the floor to the eye
+const STEP = 0.4;           // a floor this much higher or lower than the feet can still be stepped on
+const WALK_SPEED = 1.2;     // metres per second, with the keys
+const WALK_FOV = 70;        // degrees over the shorter side of the screen
+const TAP_PIXELS = 10;      // a finger that moves less than this has tapped, not dragged
+const TAP_SECONDS = 0.5;
+const CUT_ABOVE_FLOOR = 2.0;  // where the overview first cuts the model off
+const UNDER_FURNITURE = 1.2;  // a tap on a table or worktop in the overview means the floor this far under it
+const UNDER_CAMERA = 2.2;     // the scene's camera stands at most this far above its floor
+const DAYLIGHT = 1.8;         // candela: how strongly a window to the outside lights the room, by eye
+const $ = (id) => document.getElementById(id);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));  // more costs a phone much and shows little
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.92;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.localClippingEnabled = true;  // the cut is every material's own, so that what is cut away casts no shadow
+document.body.prepend(renderer.domElement);
+const canvas = renderer.domElement;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x222222);
+const sky = new THREE.HemisphereLight(0xffffff, 0xcdcac4, 1.08);
+sky.position.set(0, 0, 1);  // the model's up is z
+scene.add(sky);
+// A sun, for the shadows that give the rooms their depth. It stands where it is put (see
+// show), not where the real one is: nothing here knows the flat's place or the hour.
+const sun = new THREE.DirectionalLight(0xfff1dc, 2.0);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.03;
+scene.add(sun, sun.target);
+
+// The picture is drawn again only when something changed: a phone's battery lasts longer.
+let dirty = true;
+const redraw = () => { dirty = true; };
+
+const overCam = new THREE.PerspectiveCamera(50, 1, 0.05, 500);
+overCam.up.set(0, 0, 1);
+const walkCam = new THREE.PerspectiveCamera(WALK_FOV, 1, 0.02, 500);
+walkCam.up.set(0, 0, 1);
+
+const orbit = new OrbitControls(overCam, canvas);  // one finger turns, two zoom and move
+orbit.maxPolarAngle = Math.PI / 2 - 0.02;          // never from below the floor
+orbit.zoomToCursor = true;
+orbit.addEventListener("change", redraw);
+
+// Where the walker stands (the eye, metres) and looks: yaw anticlockwise from +x seen from
+// above, pitch up positive.
+const walker = { pos: new THREE.Vector3(), yaw: 0, pitch: 0, move: null };
+const feet = () => walker.pos.z - EYE;
+let mode = "overview";
+
+// The walker in the overview: a dot on the floor with a pointer the way it looks.
+const marker = new THREE.Group();
+{
+    const flat = (geometry, color, order) => {
+        const m = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, toneMapped: false }));
+        m.renderOrder = order;
+        marker.add(m);
+    };
+    flat(new THREE.CircleGeometry(0.2, 32), 0xffffff, 10);
+    flat(new THREE.CircleGeometry(0.16, 32), 0x2f7fe0, 11);
+    const nose = new THREE.Shape([new THREE.Vector2(0.24, -0.13), new THREE.Vector2(0.42, 0), new THREE.Vector2(0.24, 0.13)]);
+    flat(new THREE.ShapeGeometry(nose), 0x2f7fe0, 11);
+}
+scene.add(marker);
+
+// The overview cuts everything above a height away, so that the rooms show.
+const cut = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);  // every mesh's material has this one plane (see material)
+let cutTop = Infinity;  // the slider's top, above the model: nothing is cut
+let floorZ = 0;         // the floor the cut's height is told from
+
+function showCut() {
+    const z = parseFloat($("cut").value);
+    cut.constant = mode === "walk" || z >= cutTop ? 1e6 : z;  // a walker sees the whole rooms
+    $("cutlabel").textContent = z >= cutTop ? "Not cut" : `Cut at ${(z - floorZ).toFixed(2)} m`;
+    redraw();
+}
+
+let hintTimer = 0;
+function hint(text, seconds = 4) {
+    $("hint").textContent = text;
+    $("hint").classList.remove("gone");
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(() => $("hint").classList.add("gone"), seconds * 1000);
+}
+
+function setMode(next) {
+    mode = next;
+    const walking = mode === "walk";
+    $("walk").setAttribute("aria-pressed", walking);
+    $("overview").setAttribute("aria-pressed", !walking);
+    $("cutrow").style.display = walking ? "none" : "";
+    orbit.enabled = !walking;
+    marker.visible = !walking;
+    for (const thing of things) if (thing.userData.ceiling) thing.visible = walking;  // from above, a ceiling would hide its room
+    showCut();
+    walker.move = null;
+    if (walking) walker.pitch = 0;
+    hint(walking ? "Tap the floor to go there. Drag to look around."
+                 : "Drag to turn, pinch to zoom. Tap a floor to place the blue dot.");
+    redraw();
+}
+$("walk").addEventListener("click", () => setMode("walk"));
+$("overview").addEventListener("click", () => setMode("overview"));
+
+$("info").addEventListener("click", () => {
+    $("panel").hidden = !$("panel").hidden;
+    $("info").setAttribute("aria-expanded", !$("panel").hidden);
+    $("info").textContent = $("panel").hidden ? "i" : "×";
+});
+$("exposure").addEventListener("input", () => { renderer.toneMappingExposure = 2 ** parseFloat($("exposure").value); redraw(); });
+$("cut").addEventListener("input", showCut);
+
+// The floor under a point of the screen: the nearest thing there, if it is level. Walking,
+// it must be one the walker could step onto; in the overview it may be at any height, and
+// a table means the floor under it. Glass is looked through, and so is what was cut away.
+const solid = [];  // what can be tapped
+const ray = new THREE.Raycaster();
+function floorAt(clientX, clientY) {
+    const ndc = new THREE.Vector2(clientX / window.innerWidth * 2 - 1, 1 - clientY / window.innerHeight * 2);
+    ray.setFromCamera(ndc, aim());
+    if (ray.ray.direction.z >= 0) return null;  // looking up
+    for (const hit of ray.intersectObjects(solid, false)) {
+        if (hit.point.z > cut.constant) continue;
+        if (Math.abs(hit.face.normal.z) <= 0.7) return null;
+        const spot = hit.point.clone();  // the next ray reuses the hit
+        if (mode === "walk") return Math.abs(spot.z - feet()) < STEP ? spot : null;
+        return floorUnder(spot, UNDER_FURNITURE) ?? spot;
+    }
+    return null;
+}
+
+// The floor at or under a point: the lowest top of the things within reach (metres) below
+// it, so the floor under a table and not the table. Null if nothing level is there.
+function floorUnder(point, reach) {
+    ray.set(new THREE.Vector3(point.x, point.y, point.z + 0.01), new THREE.Vector3(0, 0, -1));
+    ray.far = reach + 0.01;
+    const hits = ray.intersectObjects(solid, false);
+    ray.far = Infinity;
+    const seen = new Set();
+    let lowest = null;
+    for (const hit of hits) {  // nearest first: a thing's first hit is its top
+        if (seen.has(hit.object)) continue;
+        seen.add(hit.object);
+        if (Math.abs(hit.face.normal.z) > 0.7) lowest = hit.point;
+    }
+    return lowest;
+}
+
+function tap(x, y) {
+    const spot = floorAt(x, y);
+    if (!spot) return hint(mode === "walk" ? "Tap a spot on the floor to go there." : "Tap a floor to place the blue dot.", 2.5);
+    const to = new THREE.Vector3(spot.x, spot.y, spot.z + EYE);
+    if (mode === "overview") { walker.pos.copy(to); return redraw(); }
+    const seconds = THREE.MathUtils.clamp(walker.pos.distanceTo(to) / 3, 0.25, 1);
+    walker.move = { from: walker.pos.clone(), to, start: performance.now(), seconds };
+    redraw();
+}
+
+// Fingers on the model. A finger that goes down and up in one place is a tap; once it has
+// moved further than TAP_PIXELS it is a drag, and only then does the view turn. A second
+// finger makes it neither. (The overview's turning and zooming is OrbitControls' own.)
+let touch = null;  // the one finger down: { id, x, y (where it went down), lastX, lastY, time, dragged }
+canvas.addEventListener("pointerdown", (e) => {
+    touch = e.isPrimary && e.button === 0
+        ? { id: e.pointerId, x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, time: performance.now(), dragged: false }
+        : null;
+    if (mode === "walk") canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+    if (touch?.id !== e.pointerId) return;
+    if (!touch.dragged) {
+        if (Math.hypot(e.clientX - touch.x, e.clientY - touch.y) < TAP_PIXELS) return;  // still a tap
+        touch.dragged = true;
+    }
+    const dx = e.clientX - touch.lastX, dy = e.clientY - touch.lastY;
+    touch.lastX = e.clientX;
+    touch.lastY = e.clientY;
+    if (mode !== "walk") return;
+    const perPixel = THREE.MathUtils.degToRad(walkCam.fov) / window.innerHeight;  // the scene follows the finger
+    walker.yaw += dx * perPixel;
+    walker.pitch = THREE.MathUtils.clamp(walker.pitch + dy * perPixel, -1.5, 1.5);
+    redraw();
+});
+function lift(e, tapped) {
+    if (touch?.id !== e.pointerId) return;
+    const t = touch;
+    touch = null;
+    if (tapped && !t.dragged && performance.now() - t.time < TAP_SECONDS * 1000) tap(e.clientX, e.clientY);
+}
+canvas.addEventListener("pointerup", (e) => lift(e, true));
+canvas.addEventListener("pointercancel", (e) => lift(e, false));
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();  // not the page's zoom or scroll
+    if (mode !== "walk") return;
+    walker.move = null;
+    walker.pos.x -= Math.cos(walker.yaw) * e.deltaY * 0.002;
+    walker.pos.y -= Math.sin(walker.yaw) * e.deltaY * 0.002;
+    redraw();
+}, { passive: false });
+// Safari's own pinch and double-tap zoom, which it does whatever the viewport says.
+for (const type of ["gesturestart", "gesturechange", "gestureend"]) document.addEventListener(type, (e) => e.preventDefault());
+document.addEventListener("dblclick", (e) => e.preventDefault());
+document.addEventListener("touchmove", (e) => { if (!e.target.closest("#panel, input")) e.preventDefault(); }, { passive: false });
+
+const keys = new Set();
+window.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (mode === "walk" && e.code.startsWith("Arrow")) e.preventDefault();
+    keys.add(e.code);
+});
+window.addEventListener("keyup", (e) => keys.delete(e.code));
+window.addEventListener("blur", () => keys.clear());
+
+function step(seconds, now) {
+    if (mode !== "walk") return;
+    const ahead = (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0) - (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0);
+    const right = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+    if (ahead || right) {
+        const d = WALK_SPEED * seconds * (keys.has("ShiftLeft") || keys.has("ShiftRight") ? 4 : 1);
+        walker.move = null;
+        walker.pos.x += (Math.cos(walker.yaw) * ahead + Math.sin(walker.yaw) * right) * d;
+        walker.pos.y += (Math.sin(walker.yaw) * ahead - Math.cos(walker.yaw) * right) * d;
+        redraw();
+    }
+    if (walker.move) {
+        const m = walker.move, t = Math.min(1, (now - m.start) / (m.seconds * 1000));
+        walker.pos.lerpVectors(m.from, m.to, t * t * (3 - 2 * t));  // sets off and arrives gently
+        if (t >= 1) walker.move = null;
+        redraw();
+    }
+}
+
+// The camera of the mode, set to what is to be shown now.
+function aim() {
+    const aspect = window.innerWidth / window.innerHeight;
+    if (mode !== "walk") {
+        overCam.aspect = aspect;
+        overCam.updateProjectionMatrix();
+        overCam.updateMatrixWorld();
+        return overCam;
+    }
+    const half = THREE.MathUtils.degToRad(WALK_FOV) / 2;
+    walkCam.fov = THREE.MathUtils.radToDeg(2 * (aspect >= 1 ? half : Math.atan(Math.tan(half) / aspect)));
+    walkCam.aspect = aspect;
+    walkCam.position.copy(walker.pos);
+    const c = Math.cos(walker.pitch);
+    walkCam.lookAt(walker.pos.x + c * Math.cos(walker.yaw), walker.pos.y + c * Math.sin(walker.yaw), walker.pos.z + Math.sin(walker.pitch));
+    walkCam.updateProjectionMatrix();
+    walkCam.updateMatrixWorld();
+    return walkCam;
+}
+
+function draw() {
+    marker.position.set(walker.pos.x, walker.pos.y, feet() + 0.03);
+    marker.rotation.z = walker.yaw;
+    for (const thing of things) if (thing.userData.walkOnly) thing.visible = mode === "walk";
+    renderer.render(scene, aim());
+}
+
+// As in scene_viewer.html: a finish added to the export goes into both pages.
+const images = new Map();  // an image's address -> its texture: objects that share an image share it here too
+function material(obj, folder) {
+    const color = new THREE.Color().setRGB(...obj.color, THREE.SRGBColorSpace);
+    const base = { color, side: THREE.DoubleSide, flatShading: true, clippingPlanes: [cut], clipShadows: true };
+    if (obj.finish) return finished(obj.finish, color, base);
+    if (obj.luminous_flux !== undefined || obj.luminance !== undefined)   // a light source: it glows
+        return new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, clippingPlanes: [cut] });
+    // Metal mirrors its surroundings, and this preview has none to mirror: fully metallic it would be black.
+    if (obj.material === "polished") return new THREE.MeshStandardMaterial({ ...base, metalness: 0.3, roughness: 0.2 });
+    if (obj.material === "satin") return new THREE.MeshStandardMaterial({ ...base, metalness: 0.3, roughness: 0.5 });
+    if (obj.material === "translucent")
+        return new THREE.MeshStandardMaterial({ ...base, color: 0xffffff, transparent: true, opacity: 0.75, emissive: 0xfff2dd, emissiveIntensity: 0.6 });
+    if (obj.daylight === true)  // a window to the outside: bright with the day, not see-through to the page's dark background
+        return new THREE.MeshBasicMaterial({ color: 0xdcebf7, side: THREE.DoubleSide, clippingPlanes: [cut] });
+    if (obj.material === "glass") return new THREE.MeshStandardMaterial({ ...base, transparent: true, opacity: 0.15, roughness: 0.05, depthWrite: false });
+    const m = new THREE.MeshStandardMaterial({ ...base, roughness: obj.material === "glossy" ? Math.max(0.15, 1 - obj.gloss / 62) : 1 });
+    if (obj.texture) {
+        const url = `${folder}${obj.texture}`;
+        if (!images.has(url)) {
+            const map = new THREE.TextureLoader().load(url, redraw);
+            map.colorSpace = THREE.SRGBColorSpace;
+            map.wrapS = map.wrapT = THREE.RepeatWrapping;
+            map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());  // a floor seen flat stays sharp
+            images.set(url, map);
+        }
+        m.map = images.get(url);
+        m.color.set(0xffffff);  // the image carries the colour here
+    }
+    return m;
+}
+
+// Stand where the scene's camera stands and see the whole model from above.
+function arrange(data, box) {
+    const cam = data.camera;
+    const d = new THREE.Vector3().fromArray(cam.target).sub(new THREE.Vector3().fromArray(cam.origin));
+    walker.yaw = Math.atan2(d.y, d.x);
+    const floor = floorZ = floorUnder(new THREE.Vector3().fromArray(cam.origin), UNDER_CAMERA)?.z ?? box.min.z;
+    walker.pos.set(cam.origin[0], cam.origin[1], floor + EYE);
+
+    const slider = $("cut");
+    cutTop = Math.ceil((box.max.z + 0.05) * 20) / 20;
+    slider.min = (floor + 0.3).toFixed(2);
+    slider.max = String(cutTop);
+    slider.value = Math.min(floor + CUT_ABOVE_FLOOR, cutTop);
+    showCut();
+
+    const centre = box.getCenter(new THREE.Vector3()).setZ(floor);
+    const radius = Math.hypot(box.max.x - box.min.x, box.max.y - box.min.y) / 2 || 1;
+    const aspect = window.innerWidth / window.innerHeight;
+    const half = THREE.MathUtils.degToRad(overCam.fov) / 2;
+    const distance = radius / Math.tan(aspect >= 1 ? half : Math.atan(Math.tan(half) * aspect)) * 1.05;
+    const up = THREE.MathUtils.degToRad(55), round = THREE.MathUtils.degToRad(-110);
+    overCam.position.set(centre.x + distance * Math.cos(up) * Math.cos(round),
+                         centre.y + distance * Math.cos(up) * Math.sin(round), centre.z + distance * Math.sin(up));
+    orbit.target.copy(centre);
+    orbit.minDistance = 0.5;
+    orbit.maxDistance = distance * 4;
+    orbit.update();
+}
+
+// The scene's meshes and lamps, made but not yet shown. A lamp also lights the preview, roughly.
+const YARD = {"ground": -0.67, "rise": 0.16, "east": 6.63, "deck": [-0.4, 4.415], "deckDeep": 2.6, "deckColour": 9396804, "ceiling": 2.9, "south": -0.27, "bay": [0.76, 2.69, -0.785], "north": 5.07, "garage": [6.63, 4.415, 12.23, 7.615], "fenceEast": 17.630000000000003, "fenceSouth": -1.6, "fenceNorth": 8.565000000000001, "skin": [[-0.27, 0.1, -1, 9], [2.4, 2.645, -1, 9], [3.995, 4.365, -1, 9], [0.1, 2.4, 2.4, 9], [2.645, 3.995, 2.4, 9], [2.645, 3.995, -1, 0.9079999999999999], [0.1, 2.4, -1, 0]]};
+
+// ------------------------------------------------------------------ finishes (this site only)
+// A finish gives a mesh a pattern and a sheen: scene.json names one per object ("finish"), and
+// what stands outside is built here with the same ones. Every pattern is drawn here, on a canvas:
+// the site ships no image. A tinted pattern is near white and is multiplied with the object's
+// colour, so the flat's colours stay what its data says.
+function dice(seed) {
+    return () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+                   t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+const grey = (v, warm = 0) => `rgb(${Math.round(255 * Math.min(1, v * (1 + warm)))},${Math.round(255 * Math.min(1, v))},${Math.round(255 * Math.min(1, v * (1 - warm)))})`;
+
+// Boards side by side, each of its own tone and length, with grain along them and a dark joint between.
+function planks({ rows, seed, tone = [0.84, 1], warm = 0.03, gap = 2, gapTone = 0.35, boards = [0.25, 0.8], grain = 1, knots = 0, w = 2048, h = 1024 }) {
+    return (ctx) => {
+        const r = dice(seed), rowH = h / rows;
+        for (let row = 0; row < rows; row++) {
+            const y0 = Math.round(row * rowH), y1 = Math.round((row + 1) * rowH);
+            let x = 0, first = true;
+            while (x < w) {
+                let len = Math.round(w * (boards[0] + r() * (boards[1] - boards[0])) * (first && boards[0] < 1 ? 0.3 + r() * 0.7 : 1));  // joints do not line up from row to row
+                first = false;
+                if (w - x - len < w * boards[0] * 0.6) len = w - x;  // the last board ends where the pattern repeats
+                const t = tone[0] + r() * (tone[1] - tone[0]), tint = (r() - 0.5) * 2 * warm;
+                ctx.fillStyle = grey(t, tint);
+                ctx.fillRect(x, y0, len, y1 - y0);
+                ctx.save();
+                ctx.beginPath(); ctx.rect(x, y0, len, y1 - y0); ctx.clip();
+                for (let n = 0; n < (y1 - y0) * 0.55 * grain; n++) {  // the grain: thin, slightly wavy lines
+                    const gy = y0 + r() * (y1 - y0), wave = 1 + r() * 4, at = r() * 6.3, run = 60 + r() * 300;
+                    ctx.strokeStyle = grey(r() < 0.6 ? t * (0.78 + r() * 0.12) : Math.min(1, t * 1.06), tint);
+                    ctx.globalAlpha = 0.12 + r() * 0.22;
+                    ctx.lineWidth = 0.6 + r() * 1.2;
+                    ctx.beginPath();
+                    for (let gx = x; gx <= x + len; gx += 12) ctx.lineTo(gx, gy + Math.sin(at + gx / run) * wave);
+                    ctx.stroke();
+                }
+                if (r() < knots) {  // a knot: a dark, drawn-out oval
+                    const kx = x + 30 + r() * Math.max(1, len - 60), ky = y0 + (0.25 + r() * 0.5) * (y1 - y0);
+                    ctx.globalAlpha = 0.5;
+                    ctx.fillStyle = grey(t * 0.62, tint + 0.04);
+                    ctx.beginPath(); ctx.ellipse(kx, ky, 7 + r() * 9, 3 + r() * 3, 0, 0, 6.3); ctx.fill();
+                }
+                ctx.restore();
+                ctx.globalAlpha = 1;
+                ctx.fillStyle = grey(gapTone);
+                if (boards[0] < 1) ctx.fillRect(x + len - 1, y0, Math.max(1, gap - 1), y1 - y0);  // the butt joint
+                x += len;
+            }
+            ctx.fillStyle = grey(gapTone);
+            ctx.fillRect(0, y1 - gap, w, gap);
+        }
+    };
+}
+
+function speckle({ seed, low = 0.86, high = 1, weave = 0, w = 256, h = 256 }) {
+    return (ctx) => {
+        const r = dice(seed), image = ctx.createImageData(w, h);
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+            const over = weave && ((x >> 1) + (y >> 1)) % 2 ? weave : 0;
+            const v = 255 * Math.min(1, low + r() * (high - low) - over);
+            image.data.set([v, v, v, 255], (y * w + x) * 4);
+        }
+        ctx.putImageData(image, 0, 0);
+    };
+}
+
+// Tiles in a brick bond, with a grout line.
+function tiles({ cols, rows, seed, grout = 3, groutTone = 0.74, w = 512, h = 512 }) {
+    return (ctx) => {
+        const r = dice(seed), tw = w / cols, th = h / rows;
+        ctx.fillStyle = grey(groutTone);
+        ctx.fillRect(0, 0, w, h);
+        for (let row = 0; row < rows; row++) for (let col = -1; col <= cols; col++) {
+            const x = (col + (row % 2) / 2) * tw;
+            const fill = ctx.createLinearGradient(x, row * th, x + tw, (row + 1) * th);
+            const t = 0.93 + r() * 0.07;
+            fill.addColorStop(0, grey(t)); fill.addColorStop(1, grey(t - 0.03));  // a hand-made tile is not flat
+            ctx.fillStyle = fill;
+            ctx.fillRect(x + grout / 2, row * th + grout / 2, tw - grout, th - grout);
+        }
+    };
+}
+
+function bricks({ seed, w = 512, h = 384 }) {  // four bricks by eight courses
+    return (ctx) => {
+        const r = dice(seed), bw = w / 4, bh = h / 8, joint = 5;
+        ctx.fillStyle = "#b5ada0";
+        ctx.fillRect(0, 0, w, h);
+        for (let row = 0; row < 8; row++) for (let col = -1; col <= 4; col++) {
+            const v = 0.8 + r() * 0.35, dark = r() < 0.12 ? 0.7 : 1;
+            ctx.fillStyle = `rgb(${Math.round(132 * v * dark)},${Math.round(74 * v * dark)},${Math.round(58 * v * dark)})`;
+            ctx.fillRect((col + (row % 2) / 2) * bw + joint / 2, row * bh + joint / 2, bw - joint, bh - joint);
+        }
+        const image = ctx.getImageData(0, 0, w, h);
+        for (let i = 0; i < image.data.length; i += 4) { const n = 0.92 + r() * 0.16; for (let k = 0; k < 3; k++) image.data[i + k] *= n; }
+        ctx.putImageData(image, 0, 0);
+    };
+}
+
+function streaks({ seed, low = 0.84, high = 1, w = 256, h = 256 }) {  // brushed metal: fine lines along u
+    return (ctx) => {
+        const r = dice(seed);
+        for (let y = 0; y < h; y++) { ctx.fillStyle = grey(low + r() * (high - low)); ctx.fillRect(0, y, w, 1); }
+    };
+}
+
+function grass({ seed, w = 512, h = 512 }) {
+    return (ctx) => {
+        const r = dice(seed);
+        ctx.fillStyle = "#6f9050";
+        ctx.fillRect(0, 0, w, h);
+        for (let n = 0; n < 26000; n++) {
+            const v = 0.75 + r() * 0.5;
+            ctx.fillStyle = `rgb(${Math.round(96 * v)},${Math.round(140 * v)},${Math.round(70 * v)})`;
+            ctx.fillRect(r() * w, r() * h, 2, 3 + r() * 5);
+        }
+    };
+}
+
+function veins({ seed, w = 1024, h = 512 }) {  // a marble-effect laminate: near white, a few branching grey veins
+    return (ctx) => {
+        const r = dice(seed);
+        ctx.fillStyle = grey(0.985);
+        ctx.fillRect(0, 0, w, h);
+        const vein = (x, y, a, steps, wide) => {
+            const path = [[x, y]];
+            for (let k = 0; k < steps; k++) {
+                a += (r() - 0.5) * 0.5; x += Math.cos(a) * 16; y += Math.sin(a) * 16;
+                path.push([x, y]);
+                if (wide > 1 && r() < 0.05) vein(x, y, a + (r() < 0.5 ? 0.7 : -0.7), steps / 3, wide * 0.5);
+            }
+            for (const [width, alpha, tone] of [[wide * 12, 0.05, 0.6], [wide, 0.3, 0.55]]) {  // a soft wash, and its core
+                ctx.strokeStyle = grey(tone); ctx.globalAlpha = alpha; ctx.lineWidth = width; ctx.lineCap = "round";
+                for (const [ox, oy] of [[0, 0], [w, 0], [-w, 0], [0, h], [0, -h]]) {  // again across the edges: the pattern repeats
+                    ctx.beginPath();
+                    path.forEach(([px, py], i) => i ? ctx.lineTo(px + ox, py + oy) : ctx.moveTo(px + ox, py + oy));
+                    ctx.stroke();
+                }
+            }
+        };
+        for (let n = 0; n < 6; n++) vein(r() * w, r() * h, 0.5 + r() * 0.6, 70, 1.2 + r() * 1.6);
+        ctx.globalAlpha = 1;
+    };
+}
+
+function picture({ seed, w = 512, h = 512 }) {  // an abstract print: a few soft shapes
+    return (ctx) => {
+        const r = dice(seed);
+        ctx.fillStyle = "#e8e4da";
+        ctx.fillRect(0, 0, w, h);
+        for (const colour of ["#74838a", "#c9b79c", "#2f3a40", "#b9c4c0", "#d8a25c"]) {
+            ctx.fillStyle = colour;
+            ctx.globalAlpha = 0.85;
+            ctx.beginPath();
+            ctx.ellipse(60 + r() * (w - 120), 60 + r() * (h - 120), 50 + r() * 130, 40 + r() * 110, r() * 3, 0, 6.3);
+            ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+    };
+}
+
+function corrugated({ w = 64, h = 64 }) {  // roofing iron: ridges along v
+    return (ctx) => { for (let x = 0; x < w; x++) { ctx.fillStyle = grey(0.82 + 0.18 * Math.sin(x / w * Math.PI * 2 * 4)); ctx.fillRect(x, 0, 1, h); } };
+}
+
+// name -> how it looks. `size` is the metres one repeat of the pattern covers, along and across.
+// `own`: the pattern carries its own colours; otherwise it is multiplied with the object's colour.
+// `upright`: on a standing face the pattern runs up, not along.
+const FINISHES = {
+    boards:   { draw: planks({ rows: 8, seed: 11, tone: [0.87, 1], warm: 0.03, gap: 2, gapTone: 0.58, knots: 0.5 }), canvas: [2048, 1024], size: [4.4, 1.064], rough: 0.6, bump: 0.35 },
+    oak:      { draw: planks({ rows: 16, seed: 23, tone: [0.86, 1], warm: 0.04, gap: 1, gapTone: 0.62, boards: [0.12, 0.4], w: 1024, h: 512 }), canvas: [1024, 512], size: [2.4, 0.64], rough: 0.45 },
+    table:    { draw: planks({ rows: 8, seed: 37, tone: [0.86, 1], warm: 0.035, gap: 0, boards: [1, 1], grain: 1.5, w: 1024, h: 512 }), canvas: [1024, 512], size: [2.2, 1.0], rough: 0.5 },
+    veneer:   { draw: planks({ rows: 2, seed: 41, tone: [0.93, 1], warm: 0.02, gap: 0, boards: [1, 1], grain: 0.8, w: 512, h: 512 }), canvas: [512, 512], size: [1.2, 0.6], rough: 0.5, upright: true },
+    deck:     { draw: planks({ rows: 8, seed: 53, tone: [0.74, 1], warm: 0.06, gap: 6, gapTone: 0.12, boards: [0.3, 0.9] }), canvas: [2048, 1024], size: [5.4, 0.76], rough: 0.8, bump: 1.5 },
+    palings:  { draw: planks({ rows: 8, seed: 61, tone: [0.7, 1], warm: 0.03, gap: 5, gapTone: 0.2, boards: [1, 1], w: 512, h: 512 }), canvas: [512, 512], size: [1.8, 0.8], rough: 1, upright: true },
+    weave:    { draw: speckle({ seed: 71, low: 0.8, high: 1, weave: 0.1 }), canvas: [256, 256], size: [0.32, 0.32], rough: 1 },
+    pile:     { draw: speckle({ seed: 79, low: 0.74, high: 1 }), canvas: [256, 256], size: [0.3, 0.3], rough: 1 },
+    plaster:  { draw: speckle({ seed: 83, low: 0.965, high: 1 }), canvas: [256, 256], size: [0.5, 0.5], rough: 0.95 },
+    tiles:    { draw: tiles({ cols: 4, rows: 8, seed: 89 }), canvas: [512, 512], size: [0.6, 0.6], rough: 0.22, env: 0.5 },
+    brick:    { draw: bricks({ seed: 97 }), canvas: [512, 384], size: [0.96, 0.688], rough: 1, own: true },
+    lawn:     { draw: grass({ seed: 101 }), canvas: [512, 512], size: [2.5, 2.5], rough: 1, own: true },
+    iron:     { draw: corrugated({}), canvas: [64, 64], size: [0.3, 0.3], rough: 0.6, metal: 0.3 },
+    steel:    { draw: streaks({ seed: 107 }), canvas: [256, 256], size: [0.5, 0.25], rough: 0.32, metal: 0.85, env: 1 },
+    chrome:   { rough: 0.12, metal: 1, env: 1.2 },
+    marble:   { draw: veins({ seed: 113 }), canvas: [1024, 512], size: [2.6, 1.3], rough: 0.38, env: 0.25 },
+    art:      { draw: picture({ seed: 127 }), canvas: [512, 512], size: [1.4, 1.0], rough: 0.9, own: true },
+    paint:    { rough: 1 },
+    satin:    { rough: 0.42, env: 0.25 },      // a lacquered or foiled front
+    gloss:    { rough: 0.12, env: 0.45 },      // black glass: a hob, an oven door
+    screen:   { rough: 0.3, env: 0.12 },
+    glass:    { glass: true },
+    glow:     { glow: true },
+};
+const patterns = new Map();
+let surroundings = null;  // what steel and glass mirror: a plain lit room
+function pattern(name) {
+    if (!patterns.has(name)) {
+        const f = FINISHES[name], c = document.createElement("canvas");
+        [c.width, c.height] = f.canvas;
+        f.draw(c.getContext("2d"), c.width, c.height);
+        const map = new THREE.CanvasTexture(c);
+        map.colorSpace = THREE.SRGBColorSpace;
+        map.wrapS = map.wrapT = THREE.RepeatWrapping;
+        map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+        patterns.set(name, map);
+    }
+    return patterns.get(name);
+}
+function finished(finish, color, base) {
+    const f = FINISHES[finish.split(":")[0]];
+    surroundings ??= new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+    if (f.glow) return new THREE.MeshBasicMaterial({ color: 0xfff1d6, side: THREE.DoubleSide, clippingPlanes: [cut] });
+    if (f.glass) return new THREE.MeshStandardMaterial({ ...base, color: 0xdfeaf0, transparent: true, opacity: 0.05, roughness: 0.06, metalness: 0,
+                                                         envMap: surroundings, envMapIntensity: 0.22, depthWrite: false, flatShading: false });
+    const m = new THREE.MeshStandardMaterial({ ...base, roughness: f.rough ?? 1, metalness: f.metal ?? 0 });
+    if (f.env) { m.envMap = surroundings; m.envMapIntensity = f.env; }
+    if (f.draw) {
+        m.map = pattern(finish.split(":")[0]);
+        if (f.own) m.color.set(0xffffff);
+        if (f.bump) { m.bumpMap = m.map; m.bumpScale = f.bump; }
+    }
+    return m;
+}
+// Where the pattern lies on a mesh: by its place in the flat (metres), each face seen straight on.
+// "name:y" turns the pattern on level faces, so that boards run north.
+function lay(geometry, finish) {
+    const [name, turn] = finish.split(":"), f = FINISHES[name];
+    if (!f.draw) return;
+    const p = geometry.getAttribute("position"), n = geometry.getAttribute("normal"), uv = new Float32Array(p.count * 2);
+    for (let i = 0; i < p.count; i++) {
+        const ax = Math.abs(n.getX(i)), ay = Math.abs(n.getY(i)), az = Math.abs(n.getZ(i));
+        let a, b;
+        if (az >= ax && az >= ay) [a, b] = turn === "y" ? [p.getY(i), p.getX(i)] : [p.getX(i), p.getY(i)];
+        else { [a, b] = [ax > ay ? p.getY(i) : p.getX(i), p.getZ(i)]; if (f.upright) [a, b] = [b, a]; }
+        uv[i * 2] = a / f.size[0];
+        uv[i * 2 + 1] = b / f.size[1];
+    }
+    geometry.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+}
+
+// ------------------------------------------------------------------ outside (this site only)
+// What a walker sees through the glass and can step out onto: the deck and its steps, the lawn,
+// the garage, fences and the neighbours' roofs. Metres, the room's floor at z = 0. The deck's and
+// the garage's places follow the poster's plan; everything else out here is made up.
+function yard() {
+    const out = [];
+    const put = (geometry, finish, colour, more = {}) => {
+        const g = geometry.index ? geometry.toNonIndexed() : geometry;
+        g.computeVertexNormals();
+        lay(g, finish);
+        const base = { color: new THREE.Color(colour), side: THREE.DoubleSide, flatShading: true, clippingPlanes: [cut], clipShadows: true };
+        const m = new THREE.Mesh(g, finished(finish, null, base));
+        m.receiveShadow = true;
+        m.frustumCulled = false;
+        Object.assign(m.userData, { walkOnly: true }, more);
+        out.push(m);
+        return m;
+    };
+    const box = (finish, colour, x0, y0, z0, x1, y1, z1, more) =>
+        put(new THREE.BoxGeometry(x1 - x0, y1 - y0, z1 - z0).translate((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2), finish, colour, more);
+    const post = (finish, colour, x, y, z0, z1, r) =>
+        put(new THREE.CylinderGeometry(r, r, z1 - z0, 14).rotateX(Math.PI / 2).translate(x, y, (z0 + z1) / 2), finish, colour);
+    const ball = (colour, x, y, z, r, flat = 1) => put(new THREE.IcosahedronGeometry(r, 2).scale(1, 1, flat).translate(x, y, z), "paint", colour);
+    const hip = (colour, x0, y0, x1, y1, z, rise) =>  // a hipped roof over a rectangle
+        put(new THREE.ConeGeometry(1, rise, 4, 1).rotateX(Math.PI / 2).rotateZ(Math.PI / 4)
+            .scale((x1 - x0) / 2 / Math.SQRT1_2, (y1 - y0) / 2 / Math.SQRT1_2, 1).translate((x0 + x1) / 2, (y0 + y1) / 2, z + rise / 2), "paint", colour);
+    const Y = YARD, G = Y.ground, E = Y.east;   // the lawn's level; the house's east face
+    const ground = { solid: true };
+
+    box("lawn", 0xffffff, -40, -40, G - 0.3, 70, 50, G, ground);
+    // The deck, flush with the floor but for the door's sill, and three steps down along its east edge.
+    box("deck:y", Y.deckColour, E, Y.deck[0], -0.2, E + Y.deckDeep, Y.deck[1], -0.03, ground);
+    box("paint", 0x2a2622, E, Y.deck[0] + 0.05, G, E + Y.deckDeep - 0.05, Y.deck[1] - 0.05, -0.2);
+    for (let k = 1; k <= 3; k++)
+        box("deck:y", Y.deckColour, E + Y.deckDeep + (k - 1) * 0.3, Y.deck[0], G, E + Y.deckDeep + k * 0.3, Y.deck[1], -0.03 - k * Y.rise, ground);
+    // The house from outside: brick over the east wall, round the door and the window, and its eaves and roof.
+    const top = Y.ceiling + 0.25;
+    for (const [y0, y1, z0, z1] of Y.skin) box("brick", 0xffffff, E, y0, z0 < 0 ? G : z0, E + 0.02, y1, Math.min(z1, top));
+    const [b0, b1, b2] = Y.bay;   // the bay stands out of the south wall
+    box("brick", 0xffffff, -6, Y.south - 0.02, G, b0, Y.south, top);
+    box("brick", 0xffffff, b1, Y.south - 0.02, G, E + 0.02, Y.south, top);
+    box("brick", 0xffffff, b0 - 0.02, b2 - 0.02, G, b1 + 0.02, b2, top);
+    box("brick", 0xffffff, b0 - 0.02, b2, G, b0, Y.south, top);
+    box("brick", 0xffffff, b1, b2, G, b1 + 0.02, Y.south, top);
+    box("paint", 0xf1f0ec, -6.5, Y.south - 0.5, top, E + 0.5, Y.north + 0.5, top + 0.12);
+    box("paint", 0x3a3d40, -6.5, Y.south - 0.6, top + 0.02, E + 0.6, Y.north + 0.6, top + 0.16);
+    hip(0xa2553f, -6.5, Y.south - 0.6, E + 0.6, Y.north + 0.6, top + 0.16, 2.6);
+    // The garage north of the deck: brick, an iron roof, a door to the lawn.
+    const [gx0, gy0, gx1, gy1] = Y.garage;
+    box("brick", 0xffffff, gx0, gy0, G, gx1, gy1, 2.35);
+    box("iron", 0x9aa1a6, gx0 - 0.15, gy0 - 0.25, 2.35, gx1 + 0.15, gy1 + 0.15, 2.43);
+    box("paint", 0xe9e7e0, gx1 - 1.25, gy0 - 0.03, G, gx1 - 0.35, gy0, G + 2.1);
+    box("paint", 0x4c6a5a, gx1 - 1.2, gy0 - 0.05, G + 0.02, gx1 - 0.4, gy0, G + 2.05);
+    post("chrome", 0xb9bcc0, gx1 - 0.5, gy0 - 0.08, G + 1.0, G + 1.04, 0.03);
+    // Fences round the yard.
+    const fence = (x0, y0, x1, y1) => box("palings", 0x9a917f, x0, y0, G, x1, y1, G + 1.8);
+    fence(Y.fenceEast, Y.fenceSouth, Y.fenceEast + 0.04, Y.fenceNorth);
+    fence(-12, Y.fenceSouth - 0.04, Y.fenceEast, Y.fenceSouth);
+    fence(gx1, Y.fenceNorth, Y.fenceEast, Y.fenceNorth + 0.04);
+    fence(-12, Y.north + 1.2, gx0, Y.north + 1.24);   // the side boundary, seen from the window over the sink
+    // The neighbours: a house beyond each fence.
+    const house = (x0, y0, x1, y1, wall, roof) => { box("brick", 0xffffff, x0, y0, G, x1, y1, G + 3.3); hip(roof, x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5, G + 3.3, 2.4); };
+    house(Y.fenceEast + 4, -6, Y.fenceEast + 15, 6, 0, 0x6f6a66);
+    house(Y.fenceEast + 5, 9, Y.fenceEast + 16, 20, 0, 0xa2553f);
+    house(-4, Y.fenceSouth - 12, 10, Y.fenceSouth - 1.6, 0, 0x8a4a3a);
+    house(13, Y.fenceSouth - 13, 26, Y.fenceSouth - 2, 0, 0x6f6a66);
+    house(gx0 - 2, Y.fenceNorth + 3, gx1 + 6, Y.fenceNorth + 13, 0, 0x8a4a3a);
+    house(-9, Y.north + 7, 5.2, Y.north + 17, 0, 0x6f6a66);
+    // Trees: gums beyond the fences, a lemon tree and shrubs in the yard.
+    const gum = (x, y, h, r) => {
+        post("paint", 0xcfc7b8, x, y, G, G + h, 0.22);
+        ball(0x73896b, x, y, G + h + r * 0.3, r, 0.7); ball(0x67805f, x + r * 0.6, y - r * 0.5, G + h - 0.3, r * 0.7, 0.7); ball(0x7d9273, x - r * 0.5, y + r * 0.6, G + h + 0.4, r * 0.75, 0.7);
+    };
+    gum(Y.fenceEast + 2.2, 3.5, 7.5, 3.4); gum(Y.fenceEast + 3, -9, 9, 4); gum(Y.fenceEast + 1.5, 13, 6.5, 3); gum(2, Y.fenceSouth - 15, 10, 4.5); gum(30, 24, 11, 5);
+    gum(3.6, Y.north + 4.2, 4.2, 2.2); gum(-1.5, Y.north + 5, 5.5, 2.6);   // in the neighbour's garden, past the side fence
+    const lemon = [Y.fenceEast - 2.2, Y.fenceNorth - 2.2];
+    post("paint", 0x6b5a48, ...lemon, G, G + 1.3, 0.07);
+    ball(0x3f6b3c, ...lemon, G + 2.0, 1.15, 0.85);
+    for (const [dx, dy, dz] of [[0.9, -0.5, 0], [-0.3, -1.05, 0.3], [0.5, -0.95, -0.4], [-0.95, -0.4, 0.1], [0.1, -1.1, -0.2]]) ball(0xe7c93a, lemon[0] + dx, lemon[1] + dy, G + 2.0 + dz, 0.06);
+    const leaves = [0x456044, 0x637950, 0x354e38], luck = dice(7);
+    for (let y = Y.fenceSouth + 0.8; y < Y.fenceNorth - 4; y += 0.9 + luck() * 0.9) {  // shrubs of several sizes, each of two or three crowns
+        const tall = 0.5 + luck() * 0.6;
+        for (let k = 0; k < 3; k++) ball(leaves[Math.floor(luck() * 3)], Y.fenceEast - 0.5 - luck() * 0.5, y + (luck() - 0.5) * 0.5, G + tall * (0.5 + luck() * 0.4), tall * (0.45 + luck() * 0.25), 0.9);
+    }
+    for (let y = Y.fenceSouth; y <= Y.fenceNorth; y += 2.4) box("palings", 0x8a826f, Y.fenceEast - 0.1, y - 0.05, G, Y.fenceEast, y + 0.05, G + 1.85);  // fence posts
+    for (const z of [0.4, 1.5]) box("palings", 0x8a826f, Y.fenceEast - 0.05, Y.fenceSouth, G + z, Y.fenceEast, Y.fenceNorth, G + z + 0.07);   // and rails
+    box("paint", 0x5a4a3c, Y.fenceEast - 1.5, Y.fenceSouth + 0.1, G, Y.fenceEast, Y.fenceNorth - 3.6, G + 0.04);  // the garden bed
+    // A rotary clothes line on the lawn.
+    const [hx, hy] = [E + Y.deckDeep + 5.2, 0.6];
+    post("chrome", 0xb5b8bb, hx, hy, G, G + 2.0, 0.03);
+    for (const a of [0, 1]) box("chrome", 0xb5b8bb, hx - (a ? 0.015 : 1.5), hy - (a ? 1.5 : 0.015), G + 1.97, hx + (a ? 0.015 : 1.5), hy + (a ? 1.5 : 0.015), G + 2.0);
+    for (const d of [0.6, 1.05, 1.45]) for (const [sx, sy] of [[1, 1], [-1, 1]]) {
+        box("paint", 0xd8d8d2, hx - d, hy + sy * d - 0.004, G + 1.985, hx + d, hy + sy * d + 0.004, G + 1.993);
+        box("paint", 0xd8d8d2, hx + sx * d - 0.004, hy - d, G + 1.985, hx + sx * d + 0.004, hy + d, G + 1.993);
+    }
+    // Two pots on the deck by the garage wall.
+    for (const [x, r, h] of [[E + Y.deckDeep - 0.45, 0.24, 0.42], [E + Y.deckDeep - 1.05, 0.17, 0.3]]) {
+        post("paint", 0xb4654a, x, Y.deck[1] - 0.4, -0.03, -0.03 + h, r);
+        ball(0x4f7a4a, x, Y.deck[1] - 0.4, -0.03 + h + r * 0.9, r * 1.5, 0.9);
+    }
+    // The sky: pale at the horizon, bluer overhead.
+    const c = document.createElement("canvas");
+    c.width = 4; c.height = 256;
+    const ctx = c.getContext("2d"), fade = ctx.createLinearGradient(0, 0, 0, 256);
+    fade.addColorStop(0, "#4f93d6"); fade.addColorStop(0.5, "#cfe4f4"); fade.addColorStop(0.52, "#dfe8ea"); fade.addColorStop(1, "#dfe8ea");
+    ctx.fillStyle = fade; ctx.fillRect(0, 0, 4, 256);
+    const blue = new THREE.CanvasTexture(c);
+    blue.colorSpace = THREE.SRGBColorSpace;
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(300, 24, 16).rotateX(Math.PI / 2),
+                                new THREE.MeshBasicMaterial({ map: blue, side: THREE.BackSide, toneMapped: false, depthWrite: false }));
+    dome.userData.walkOnly = true;
+    dome.renderOrder = -1;
+    out.push(dome);
+    return out;
+}
+
+// A soft dark patch on the floor under a piece of furniture, where the sun's shadow does not reach:
+// without it the piece seems to float.
+let shade = null;
+function contactShadow(box) {
+    if (!shade) {
+        const c = document.createElement("canvas");
+        c.width = c.height = 128;
+        const ctx = c.getContext("2d");
+        ctx.filter = "blur(9px)";
+        ctx.fillStyle = "#30271e";
+        ctx.fillRect(22, 22, 84, 84);
+        shade = new THREE.CanvasTexture(c);
+    }
+    const reach = 0.1, w = box.max.x - box.min.x + 2 * reach, d = box.max.y - box.min.y + 2 * reach;
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w * 128 / 106, d * 128 / 106),
+                             new THREE.MeshBasicMaterial({ map: shade, transparent: true, opacity: 0.3, depthWrite: false, clippingPlanes: [cut] }));
+    m.position.set((box.min.x + box.max.x) / 2, (box.min.y + box.max.y) / 2, box.min.z + 0.016);  // above a rug
+    m.renderOrder = 1;
+    return m;
+}
+const folder = "scene/";
+async function build(data, progress) {
+    const loader = new PLYLoader();
+    const built = { things: [], box: new THREE.Box3(), failed: 0 };
+    await Promise.all(data.objects.map(async (obj) => {
+        try {
+            // Each triangle gets corners and a normal of its own: a shadow is set off along the
+            // normal, and one shared between faces would bend it across a wall.
+            const geometry = (await loader.loadAsync(`${folder}${obj.ply}`)).toNonIndexed();
+            geometry.computeVertexNormals();
+            if (obj.finish) lay(geometry, obj.finish);
+            const mesh = new THREE.Mesh(geometry, material(obj, folder));
+            mesh.name = obj.label;
+            mesh.userData.ceiling = obj.ceiling === true;
+            mesh.userData.solid = obj.material !== "glass" && !mesh.userData.ceiling;
+            mesh.castShadow = obj.material !== "glass";
+            mesh.receiveShadow = true;
+            built.things.push(mesh);
+            if (obj.contact) { geometry.computeBoundingBox(); built.things.push(contactShadow(geometry.boundingBox)); }
+            geometry.computeBoundingBox();
+            built.box.union(geometry.boundingBox);
+            if (obj.daylight === true) {  // a window to the outside: it lights what is near it
+                const day = new THREE.PointLight(0xe6efff, DAYLIGHT, 8, 1);
+                geometry.boundingBox.getCenter(day.position);
+                built.things.push(day);
+            }
+            if (obj.luminous_flux !== undefined) {
+                const lamp = new THREE.PointLight(0xffe2b8, obj.luminous_flux / 250, 0, 2);
+                geometry.boundingBox.getCenter(lamp.position);
+                built.things.push(lamp);
+            }
+        } catch (e) {
+            built.failed += 1;
+            console.error(obj.label, e);
+        }
+        progress?.();
+    }));
+    built.things.push(...yard());
+    return built;
+}
+
+// Put a built scene in place of the one shown.
+let things = [];     // the meshes and lamps shown
+let shown = null;    // the text of their scene.json
+function show(data, built) {
+    for (const old of things) {
+        scene.remove(old);
+        old.geometry?.dispose();
+        old.material?.dispose();  // not its image: the next scene may use it too
+    }
+    things = built.things;
+    solid.length = 0;
+    for (const thing of things) {
+        scene.add(thing);
+        if (thing.userData.solid) solid.push(thing);
+        if (thing.userData.ceiling) thing.visible = mode === "walk";
+    }
+    // The sun shines from the south-east, steeply, and its shadows cover the whole model.
+    const centre = built.box.getCenter(new THREE.Vector3());
+    const reach = built.box.getSize(new THREE.Vector3()).length() / 2 || 1;
+    sun.target.position.copy(centre);
+    sun.position.copy(centre).add(new THREE.Vector3(1, 0.2, 0.8).normalize().multiplyScalar(reach * 2));
+    Object.assign(sun.shadow.camera, { left: -reach, right: reach, top: reach, bottom: -reach, near: 0.1, far: reach * 4 });
+    sun.shadow.camera.updateProjectionMatrix();
+    document.title = data.document;
+    $("title").textContent = data.document;
+    $("count").textContent = `${data.objects.length} objects`;
+    $("problem").hidden = !built.failed;
+    $("problem").textContent = `${built.failed} of ${data.objects.length} objects did not load.`;
+    redraw();
+}
+
+async function sceneText() {
+    const answer = await fetch(`${folder}scene.json`, { cache: "no-cache" });
+    if (!answer.ok) throw new Error(`scene.json: ${answer.status}`);
+    return answer.text();
+}
+
+async function load() {
+    const text = await sceneText();
+    const data = JSON.parse(text);
+    let done = 0;
+    const built = await build(data, () => { $("load").textContent = `Loading… ${++done} of ${data.objects.length}`; });
+    if (built.box.isEmpty()) throw new Error("no object loaded");
+    show(data, built);
+    shown = text;
+    arrange(data, built.box);
+    $("load").remove();
+    setMode("walk");
+    if (built.failed) hint(`${built.failed} objects did not load.`, 8);
+    view.ready = true;
+}
+
+// The scene may be exported again while the page is open (a model that is being edited):
+// look every two seconds, and show a changed scene from where the viewer stands.
+let looking = false;
+async function refresh() {
+    if (!view.ready || looking || document.hidden) return;
+    looking = true;
+    try {
+        const text = await sceneText();
+        if (text === shown) return;
+        const data = JSON.parse(text);
+        const built = await build(data);
+        // A mesh that is gone means the scene changed again meanwhile: the next look gets it.
+        if (built.failed || built.box.isEmpty()) return;
+        show(data, built);
+        shown = text;
+        view.changes += 1;
+    } catch (e) {  // the server may be away for a moment
+    } finally {
+        looking = false;
+    }
+}
+setInterval(refresh, 2000);
+
+function resize() { renderer.setSize(window.innerWidth, window.innerHeight); redraw(); }
+window.addEventListener("resize", resize);
+resize();
+
+let last = performance.now();
+renderer.setAnimationLoop((now) => {
+    step(Math.min(0.1, (now - last) / 1000), now);
+    last = now;
+    if (!dirty) return;
+    dirty = false;
+    draw();
+});
+
+// For tests and the console: what the page shows. Reading it changes nothing.
+const view = window.sceneView = {
+    ready: false,
+    changes: 0,  // how often a changed scene took the place of the one shown
+    stand: (x, y, yaw, pitch = 0, eye = EYE) => { walker.pos.set(x, y, floorZ + eye); walker.yaw = yaw; walker.pitch = pitch; walker.move = null; redraw(); },
+    get mode() { return mode; },
+    get eye() { return walker.pos.toArray(); },
+    get moving() { return walker.move !== null; },
+    get looking() { return [walker.yaw, walker.pitch]; },
+    get cut() { return cut.constant; },
+    floorAt: (x, y) => floorAt(x, y)?.toArray() ?? null,  // where a tap there would lead
+};
+
+setMode("overview");
+load().catch((e) => { $("load").textContent = `Could not load the scene: ${e.message}`; });
+</script>
+</body>
+</html>
